@@ -1,17 +1,17 @@
-//! Internet speed measured against the nearest speedtest.net server: once after start, then hourly.
+//! Internet speed measured against the nearest speedtest.net server, as often as the settings say.
+//! The last result is kept on disk, so a restart does not measure again.
 
 use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::config::{PageKind, Settings};
+use crate::config::{PageKind, Settings, config_dir};
 
 const SERVERS: &str = "https://www.speedtest.net/api/js/servers?engine=js&limit=5";
-const EVERY: Duration = Duration::from_secs(3600);
 const RETRY: Duration = Duration::from_secs(300);
 const STREAMS: usize = 4;
 /// The first part of a transfer is still speeding up and is not counted.
@@ -102,25 +102,60 @@ fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into()
 }
 
-/// Background thread; measures only while the PC page is enabled. `None` until the first result.
+#[derive(Serialize, Deserialize, Clone, Copy)]
+struct Saved {
+    down: f64,
+    up: f64,
+    /// UNIX seconds.
+    measured_at: u64,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A result from the future means the clock was changed; measure again then.
+fn is_due(measured_at: u64, now: u64, hours: u32) -> bool {
+    now < measured_at || now - measured_at >= u64::from(hours) * 3600
+}
+
+/// Background thread; measures only while the PC page is enabled. `None` = nothing to show.
 pub fn spawn(settings: Arc<Mutex<Settings>>) -> Arc<Mutex<Option<Speed>>> {
     let out = Arc::new(Mutex::new(None));
     let shared = out.clone();
     std::thread::spawn(move || {
         let agent = agent();
-        let mut next = Instant::now();
+        let path = config_dir().join("speedtest.json");
+        let mut last: Option<Saved> =
+            std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
+        let mut retry_at = Instant::now();
         loop {
-            let wanted = settings.lock().unwrap().pages.iter().any(|p| p.kind == PageKind::Pc && p.enabled);
-            if wanted && Instant::now() >= next {
-                match run(&agent) {
-                    Ok(speed) => {
-                        log::info!("Speedtest: ↓ {:.0} Mbit/s, ↑ {:.0} Mbit/s", speed.down, speed.up);
-                        *shared.lock().unwrap() = Some(speed);
-                        next = Instant::now() + EVERY;
-                    }
-                    Err(e) => {
-                        log::warn!("Speedtest: {e:#}");
-                        next = Instant::now() + RETRY;
+            let (hours, page) = {
+                let s = settings.lock().unwrap();
+                (s.speed_every_hours, s.pages.iter().any(|p| p.kind == PageKind::Pc && p.enabled))
+            };
+            if hours == 0 {
+                *shared.lock().unwrap() = None;
+            } else {
+                if let Some(saved) = last {
+                    shared.lock().unwrap().get_or_insert(Speed { down: saved.down, up: saved.up, at: Instant::now() });
+                }
+                let due = last.is_none_or(|s| is_due(s.measured_at, unix_now(), hours));
+                if page && due && Instant::now() >= retry_at {
+                    match run(&agent) {
+                        Ok(speed) => {
+                            log::info!("Speedtest: ↓ {:.0} Mbit/s, ↑ {:.0} Mbit/s", speed.down, speed.up);
+                            *shared.lock().unwrap() = Some(speed);
+                            let saved = Saved { down: speed.down, up: speed.up, measured_at: unix_now() };
+                            if let Ok(json) = serde_json::to_vec(&saved) {
+                                let _ = std::fs::create_dir_all(config_dir()).and_then(|()| std::fs::write(&path, json));
+                            }
+                            last = Some(saved);
+                        }
+                        Err(e) => {
+                            log::warn!("Speedtest: {e:#}");
+                            retry_at = Instant::now() + RETRY;
+                        }
                     }
                 }
             }
@@ -133,6 +168,13 @@ pub fn spawn(settings: Arc<Mutex<Settings>>) -> Arc<Mutex<Option<Speed>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measures_once_per_interval() {
+        assert!(!is_due(1000, 1000 + 86_399, 24));
+        assert!(is_due(1000, 1000 + 86_400, 24));
+        assert!(is_due(1000, 500, 24));
+    }
 
     #[test]
     #[ignore = "uses the network"]

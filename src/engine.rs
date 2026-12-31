@@ -10,7 +10,7 @@ use eframe::egui;
 use tiny_skia::Pixmap;
 
 use crate::config::{PageKind, Settings, config_dir};
-use crate::{claude, media, monitor, speedtest, theme};
+use crate::{claude, dim, media, monitor, speedtest, theme};
 use crate::display::Lcd;
 use crate::pages::Pages;
 use crate::render::{self, ClockView, PlayView, Renderer, Scene};
@@ -18,6 +18,8 @@ use crate::music::SharedState;
 use crate::{jellyfin, spotify};
 use crate::system::HotkeyCmd;
 
+/// The one slot of the display the app stores into.
+const SLOT: usize = 0;
 const DOTS_TIME: Duration = Duration::from_secs(3);
 const RECONNECT: Duration = Duration::from_secs(2);
 /// How often the connection is checked, and how many times a silent display is greeted again.
@@ -31,9 +33,9 @@ pub enum Cmd {
     Step(isize),
     /// Jump to a page (the user opened its tab).
     Show(PageKind),
-    /// Write a prepared file into a device slot.
-    Store { slot: usize, ext: &'static str, data: Vec<u8>, name: String },
-    Clear(usize),
+    /// Store a prepared file in the display, replacing what is there.
+    Store { ext: &'static str, data: Vec<u8>, name: String },
+    Clear,
     /// Settings changed, redraw now.
     Refresh,
     Stop,
@@ -137,7 +139,7 @@ impl Core {
     }
 
     /// Converts the file in the background, then lets the engine upload it.
-    pub fn upload(self: &Arc<Self>, slot: usize, path: std::path::PathBuf) {
+    pub fn upload(self: &Arc<Self>, path: std::path::PathBuf) {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let rotation = self.settings.lock().unwrap().rotation;
         self.update_media(|m| {
@@ -146,7 +148,7 @@ impl Core {
         });
         let core = self.clone();
         std::thread::spawn(move || match media::prepare(&path, rotation) {
-            Ok((ext, data)) => core.send(Cmd::Store { slot, ext, data, name }),
+            Ok((ext, data)) => core.send(Cmd::Store { ext, data, name }),
             Err(e) => core.update_media(|m| {
                 m.busy = None;
                 m.message = Some(format!("{e:#}"));
@@ -203,10 +205,11 @@ pub fn run(core: Arc<Core>, rx: Receiver<Cmd>) -> Result<()> {
     let weather = crate::weather::spawn(core.settings.clone());
     let monitor = monitor::spawn(core.settings.clone());
     let speed = speedtest::spawn(core.settings.clone());
+    let locked = dim::watch_lock(core.settings.clone());
     // Streaming is off, the device plays its stored media.
     let mut standby = false;
-    // Local copy of the only stored picture: (slot, picture); `None` = look it up again.
-    let mut thumbnail: Option<(usize, Option<Pixmap>)> = None;
+    // Local copy of the stored picture; `None` = look it up again.
+    let mut thumbnail: Option<Option<Pixmap>> = None;
     // The last frame and its page, to animate from when the page changes.
     let mut shown: Option<(PageKind, Pixmap)> = None;
     let mut transition: Option<(Pixmap, Instant)> = None;
@@ -227,6 +230,17 @@ pub fn run(core: Arc<Core>, rx: Receiver<Cmd>) -> Result<()> {
         let settings = core.settings.lock().unwrap().clone();
         let mut monitor = monitor.lock().unwrap().clone();
         monitor.pc.speed = *speed.lock().unwrap();
+        if settings.fahrenheit {
+            let convert = |t: Option<f32>| t.map(|c| c * 9.0 / 5.0 + 32.0);
+            monitor.pc.cpu_temp = convert(monitor.pc.cpu_temp);
+            monitor.pc.gpu_temp = convert(monitor.pc.gpu_temp);
+        }
+        let hour = chrono::Timelike::hour(&chrono::Local::now()) as u8;
+        let dimmed = settings.dim_at_night && dim::is_night(hour, settings.night_from, settings.night_to)
+            || settings.dim_on_lock && locked.load(Ordering::Relaxed);
+        let level = if dimmed { settings.brightness.min(settings.dim_brightness) } else { settings.brightness };
+        // Switched off: a black frame is sent, in case the panel still glows at zero brightness.
+        let off = dimmed && level == 0;
         let claude_locked = monitor.claude_running == Some(false);
         pages.configure(&settings.pages, claude_locked.then_some(PageKind::Claude));
         // Reading Claude's settings is only needed while its page waits for data.
@@ -234,19 +248,13 @@ pub fn run(core: Arc<Core>, rx: Receiver<Cmd>) -> Result<()> {
         // Unknown slots count as filled: the device knows better than we do.
         let slots = core.media.lock().unwrap().slots.clone();
         let has_media = slots.as_ref().is_none_or(|s| s.contains(&true));
-        // A single picture with a local copy can be streamed like any page. Handing the screen
-        // to the device instead makes it blink, so that is left for videos and unknown files.
-        let only_slot = slots.and_then(|s| {
-            let mut filled = s.iter().enumerate().filter(|(_, f)| **f).map(|(i, _)| i);
-            filled.next().filter(|_| filled.next().is_none())
-        });
-        let picture = only_slot.filter(|_| pages.current() == PageKind::Media).and_then(|slot| {
-            if thumbnail.as_ref().is_none_or(|(s, _)| *s != slot) {
-                thumbnail = Some((slot, load_thumbnail(slot)));
-            }
-            thumbnail.as_ref().and_then(|(_, p)| p.as_ref())
-        });
-        let showing_stored = pages.current() == PageKind::Media && has_media && picture.is_none();
+        // A picture with a local copy can be streamed like any page. Handing the screen to the
+        // device instead makes it blink, so that is left for videos and files stored by others.
+        let ours_only = slots.is_some_and(|s| s.iter().enumerate().all(|(i, filled)| *filled == (i == SLOT)));
+        let picture = (pages.current() == PageKind::Media && ours_only)
+            .then(|| thumbnail.get_or_insert_with(load_thumbnail).as_ref())
+            .flatten();
+        let showing_stored = !off && pages.current() == PageKind::Media && has_media && picture.is_none();
         let pixmap = {
             let state = core.music.lock().unwrap();
             let playing = state
@@ -268,6 +276,8 @@ pub fn run(core: Arc<Core>, rx: Receiver<Cmd>) -> Result<()> {
                         now: chrono::Local::now().naive_local(),
                         weather: weather.as_deref(),
                         face: settings.clock_face,
+                        color: settings.clock_color,
+                        twelve_hour: settings.clock_12h,
                     })
                 }
                 (PageKind::Music, Some(p), Some(theme)) => Scene::Playing(PlayView {
@@ -280,7 +290,9 @@ pub fn run(core: Arc<Core>, rx: Receiver<Cmd>) -> Result<()> {
                 }),
                 (PageKind::Music, ..) => Scene::Idle { message: state.message.as_deref() },
                 (PageKind::Pc, ..) => Scene::Pc(&monitor.pc, settings.pc_face),
-                (PageKind::Claude, ..) => Scene::Claude { usage: monitor.claude.as_ref(), linked },
+                (PageKind::Claude, ..) => {
+                    Scene::Claude { usage: monitor.claude.as_ref(), linked, twelve_hour: settings.clock_12h }
+                }
                 (PageKind::Media, ..) if has_media => Scene::Stored(picture),
                 (PageKind::Media, ..) => Scene::NoMedia,
             };
@@ -302,8 +314,9 @@ pub fn run(core: Arc<Core>, rx: Receiver<Cmd>) -> Result<()> {
             None => pixmap,
         };
         shown = Some((page, pixmap.clone()));
+        let pixmap = if off { render::blank() } else { pixmap };
         let popping = page == PageKind::Pc && monitor.pc.speed.is_some_and(|s| s.at.elapsed() < render::POP);
-        let animating = transition.is_some() || popping;
+        let animating = !off && (transition.is_some() || popping);
 
         {
             let mut frame = core.frame.lock().unwrap();
@@ -356,9 +369,9 @@ pub fn run(core: Arc<Core>, rx: Receiver<Cmd>) -> Result<()> {
         if let Some(l) = &mut lcd {
             // The display needs a steady stream, so unchanged frames are sent too.
             let sent = (|| -> Result<()> {
-                if brightness != Some(settings.brightness) {
-                    l.set_brightness(settings.brightness)?;
-                    brightness = Some(settings.brightness);
+                if brightness != Some(level) {
+                    l.set_brightness(level)?;
+                    brightness = Some(level);
                 }
                 // The media page hands the screen to the device at once.
                 if showing_stored {
@@ -403,31 +416,34 @@ pub fn run(core: Arc<Core>, rx: Receiver<Cmd>) -> Result<()> {
                     pages.show(page, Instant::now());
                 }
                 Ok(Cmd::Refresh) => {}
-                Ok(Cmd::Store { slot, ext, data, name }) => {
+                Ok(Cmd::Store { ext, data, name }) => {
                     let rotation = core.settings.lock().unwrap().rotation;
                     let done = match &mut lcd {
                         None => Err(anyhow::anyhow!("The display is not connected")),
                         Some(l) => {
                             let label = format!("Uploading {name}…");
-                            l.store(slot, ext, &data, &mut |p| core.update_media(|m| m.busy = Some((label.clone(), p))))
+                            // Anything else stored would take turns with the new file.
+                            clear_filled(&core, l, Some(SLOT)).and_then(|()| {
+                                l.store(SLOT, ext, &data, &mut |p| core.update_media(|m| m.busy = Some((label.clone(), p))))
+                            })
                         }
                     };
                     if done.is_ok() {
-                        save_thumbnail(slot, (ext == "jpg").then_some(data.as_slice()), rotation);
+                        save_thumbnail((ext == "jpg").then_some(data.as_slice()), rotation);
                     }
-                    finish_media(&core, &mut lcd, slot, done.map(|()| name));
+                    finish_media(&core, &mut lcd, done.map(|()| name));
                     thumbnail = None;
                     standby = false;
                 }
-                Ok(Cmd::Clear(slot)) => {
+                Ok(Cmd::Clear) => {
                     let done = match &mut lcd {
                         None => Err(anyhow::anyhow!("The display is not connected")),
-                        Some(l) => l.clear_slot(slot),
+                        Some(l) => clear_filled(&core, l, None),
                     };
                     if done.is_ok() {
-                        save_thumbnail(slot, None, 0);
+                        save_thumbnail(None, 0);
                     }
-                    finish_media(&core, &mut lcd, slot, done.map(|()| String::new()));
+                    finish_media(&core, &mut lcd, done.map(|()| String::new()));
                     thumbnail = None;
                     standby = false;
                 }
@@ -439,13 +455,13 @@ pub fn run(core: Arc<Core>, rx: Receiver<Cmd>) -> Result<()> {
     }
 }
 
-fn thumbnail_path(slot: usize) -> std::path::PathBuf {
-    config_dir().join(format!("slot-{slot}.jpg"))
+fn thumbnail_path() -> std::path::PathBuf {
+    config_dir().join(format!("slot-{SLOT}.jpg"))
 }
 
 /// Keeps a copy of an uploaded picture (the device cannot be asked for it); `None` removes it.
-fn save_thumbnail(slot: usize, jpeg: Option<&[u8]>, rotation: u16) {
-    let path = thumbnail_path(slot);
+fn save_thumbnail(jpeg: Option<&[u8]>, rotation: u16) {
+    let path = thumbnail_path();
     let result = match jpeg {
         Some(data) => image::load_from_memory(data).and_then(|img| {
             // The upload is already rotated for the mounting; the preview is not.
@@ -463,12 +479,12 @@ fn save_thumbnail(slot: usize, jpeg: Option<&[u8]>, rotation: u16) {
         }
     };
     if let Err(e) = result {
-        log::warn!("Preview of slot {}: {e}", slot + 1);
+        log::warn!("Preview of the stored picture: {e}");
     }
 }
 
-fn load_thumbnail(slot: usize) -> Option<Pixmap> {
-    let img = image::open(thumbnail_path(slot)).ok()?;
+fn load_thumbnail() -> Option<Pixmap> {
+    let img = image::open(thumbnail_path()).ok()?;
     Some(theme::to_pixmap(&img.to_rgba8()))
 }
 
@@ -477,12 +493,23 @@ fn refresh_slots(core: &Core, lcd: Option<&mut Lcd>) {
     core.update_media(|m| m.slots = slots);
 }
 
-/// `name` = what is in the slot now (empty after deleting).
-fn finish_media(core: &Core, lcd: &mut Option<Lcd>, slot: usize, result: Result<String>) {
+/// Empties every filled slot of the display except `keep`.
+fn clear_filled(core: &Core, lcd: &mut Lcd, keep: Option<usize>) -> Result<()> {
+    let slots = core.media.lock().unwrap().slots.clone().unwrap_or_default();
+    for (slot, filled) in slots.into_iter().enumerate() {
+        if filled && Some(slot) != keep {
+            lcd.clear_slot(slot)?;
+        }
+    }
+    Ok(())
+}
+
+/// `name` = what is stored now (empty after deleting).
+fn finish_media(core: &Core, lcd: &mut Option<Lcd>, result: Result<String>) {
     let message = match result {
         Ok(name) => {
             let done = if name.is_empty() { "Deleted" } else { "Uploaded" };
-            core.update_settings(|s| s.slot_names[slot] = name);
+            core.update_settings(|s| s.media_name = name);
             done.to_string()
         }
         Err(e) => format!("{e:#}"),

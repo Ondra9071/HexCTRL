@@ -20,7 +20,9 @@ mod transport;
 #[path = "transport_unix.rs"]
 mod transport;
 
+#[cfg(unix)]
 const VID: u16 = 0x2516;
+#[cfg(unix)]
 const PID: u16 = 0x0222;
 const REPORT_SIZE: usize = 1024;
 const CHUNK_PAYLOAD: usize = 1000;

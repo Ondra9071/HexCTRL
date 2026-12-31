@@ -4,7 +4,7 @@
 
 # HexCTRL
 
-**Your own screens on the round display of the Cooler Master Atmos II cooler. Linux and Windows.**
+**Your own screens on the round display of the Cooler Master Atmos II cooler. Linux & Windows.**
 
 [Getting started](#getting-started) · [Pages](#pages) · [Setup](#setup) · [Development](#development)
 
@@ -19,19 +19,24 @@ It has a window with a live preview, lives in the tray and reconnects the displa
 
 | Page | What it shows |
 |---|---|
-| **Clock** | five faces, date, Czech name day, optional temperature and humidity |
+| **Clock** | five faces in any colour, 12 or 24 hours, date, optional temperature and humidity |
 | **Music** | cover, track and progress from Spotify or Jellyfin, opens when music starts |
 | **PC** | four styles: CPU and GPU load and temperature, RAM, internet speed |
 | **Claude** | 5-hour and weekly limits of Claude Code, skipped while it is not running |
-| **Media** | a picture or video stored in the display, which plays without the app too |
+| **Media** | one picture or video stored in the display, which plays without the app too |
 
 Switch pages with `Ctrl+Alt+←/→`. Each page can be turned off and reordered, and one of
-them is the default.
+them is the default. The display can be dimmed or switched off at night and while the
+computer is locked, and temperatures shown in °F.
 
 <div align="center">
 <img src="docs/clocks.png" alt="Four of the clock faces" width="820">
 <br><br>
 <img src="docs/pc.png" alt="The four styles of the PC page" width="820">
+</div>
+
+<div align="center">
+<img src="docs/window.png" alt="The settings window with a live preview of the display" width="820">
 </div>
 
 ## Getting started
@@ -46,7 +51,7 @@ cargo run --release
 On Linux, allow access to the USB device once:
 
 ```bash
-sudo cp packaging/99-coolermaster-lcd.rules /etc/udev/rules.d/
+sudo cp packaging/70-hexctrl.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
@@ -74,7 +79,7 @@ Settings and tokens are kept in `~/.config/hexctrl` (Linux) or `%APPDATA%\hexctr
 |---|---|---|
 | Spotify or Jellyfin | when signed in | your requests for the current track |
 | open-meteo.com | when a city is set | the city name |
-| speedtest.net | with the PC page on, at start and hourly | test traffic (hundreds of MB on a fast line) |
+| speedtest.net | with the PC page on, once a day by default | test traffic (hundreds of MB on a fast line) |
 
 ## Limits on Windows
 

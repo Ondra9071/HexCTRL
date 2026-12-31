@@ -14,7 +14,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::{REDIRECT_URI, token_path};
+use crate::config::{REDIRECT_URI, token_path, write_private};
 use crate::music::{Failure, Playback, Poll, Track, agent};
 
 const AUTH_URL: &str = "https://accounts.spotify.com/authorize";
@@ -71,18 +71,7 @@ impl Auth {
 
     fn save(&self) -> Result<()> {
         let token = self.token.as_ref().context("no token")?;
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = self.path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(token)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        }
-        fs::rename(&tmp, &self.path)?;
-        Ok(())
+        write_private(&self.path, &serde_json::to_vec_pretty(token)?)
     }
 
     /// A valid access token; refreshes it when needed.

@@ -1,0 +1,3 @@
+# Cooler Master LCD (2516:0222): access for the user who is logged in at the computer.
+# The number in the file name must stay below 73, or the uaccess tag has no effect.
+SUBSYSTEM=="usb", ATTR{idVendor}=="2516", ATTR{idProduct}=="0222", TAG+="uaccess"

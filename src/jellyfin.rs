@@ -3,14 +3,13 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::jellyfin_path;
+use crate::config::{jellyfin_path, write_private};
 use crate::music::{Failure, Playback, Poll, Track, agent};
 
 pub const NEED_LOGIN: &str = "Sign in to Jellyfin in the app";
@@ -75,25 +74,8 @@ pub fn login(url: &str, user: &str, password: &str) -> Result<()> {
     }
     let parsed: AuthResponse = serde_json::from_str(&resp.body_mut().read_to_string()?)
         .context("Unexpected response, is this a Jellyfin address?")?;
-    save(&jellyfin_path(), &Login { url, token: parsed.access_token, user_id: parsed.user.id, device_id })
-}
-
-/// Writes the token readable by the owner only.
-fn save(path: &Path, login: &Login) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("tmp");
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options.open(&tmp)?.write_all(&serde_json::to_vec_pretty(login)?)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let login = Login { url, token: parsed.access_token, user_id: parsed.user.id, device_id };
+    write_private(&jellyfin_path(), &serde_json::to_vec_pretty(&login)?)
 }
 
 #[derive(Deserialize)]

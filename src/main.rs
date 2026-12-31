@@ -4,6 +4,7 @@
 mod autostart;
 mod claude;
 mod config;
+mod dim;
 mod display;
 mod engine;
 mod jellyfin;
@@ -108,7 +109,10 @@ fn preview(cover: Option<String>, dir: Option<String>) -> Result<()> {
             theme: &theme,
         })
     };
-    let clock = |face| Scene::Clock(ClockView { now, weather: Some("22.4 °C · 61 %"), face });
+    let color = config::CLOCK_COLORS[0].1;
+    let clock = |face| {
+        Scene::Clock(ClockView { now, weather: Some("22.4 °C · 61 %"), face, color, twelve_hour: false })
+    };
     for (name, scene, dots) in [
         ("clock", clock(ClockFace::Dial), Some((0, 5))),
         ("clock-analog", clock(ClockFace::Analog), None),
@@ -121,7 +125,7 @@ fn preview(cover: Option<String>, dir: Option<String>) -> Result<()> {
         ("pc-rings", Scene::Pc(&pc, PcFace::Rings), None),
         ("pc-bars", Scene::Pc(&pc, PcFace::Bars), None),
         ("pc-minimal", Scene::Pc(&pc, PcFace::Minimal), None),
-        ("claude", Scene::Claude { usage: Some(&usage), linked: true }, None),
+        ("claude", Scene::Claude { usage: Some(&usage), linked: true, twelve_hour: false }, None),
         ("media-empty", Scene::NoMedia, None),
         ("idle", Scene::Idle { message: Some("Sign in to Spotify in the app") }, None),
     ] {

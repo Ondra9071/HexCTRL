@@ -6,7 +6,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, Key, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2,
 };
 
-use crate::config::{ClockFace, MusicSource, PageKind, PcFace, Settings, config_dir, jellyfin_path, token_path};
+use crate::config::{CLOCK_COLORS, ClockFace, MusicSource, PageKind, PcFace, Settings, config_dir, jellyfin_path, token_path};
 use crate::engine::{Cmd, Core};
 use crate::system::HotkeyCmd;
 use crate::{autostart, claude, media, render};
@@ -35,8 +35,8 @@ struct Window {
     recording: Option<i8>,
     autostart: bool,
     claude_linked: bool,
-    /// Slot operation waiting for a second click: (slot, delete).
-    confirm: Option<(usize, bool)>,
+    /// Media operation waiting for a second click: `true` = delete.
+    confirm: Option<bool>,
     note: Option<String>,
     /// Typed Jellyfin password; never saved.
     password: String,
@@ -281,6 +281,48 @@ impl Window {
                 self.core.update_settings(|s| s.brightness = v);
             }
         });
+        card(ui, "Units", |ui| {
+            let mut twelve = settings.clock_12h;
+            if ui.checkbox(&mut twelve, "12-hour clock").changed() {
+                self.core.update_settings(|s| s.clock_12h = twelve);
+            }
+            let mut fahrenheit = settings.fahrenheit;
+            if ui.checkbox(&mut fahrenheit, "Temperatures in °F").changed() {
+                self.core.update_settings(|s| s.fahrenheit = fahrenheit);
+            }
+        });
+        card(ui, "Night and lock screen", |ui| {
+            let mut night = settings.dim_at_night;
+            if ui.checkbox(&mut night, "Dim at night").changed() {
+                self.core.update_settings(|s| s.dim_at_night = night);
+            }
+            if night {
+                let (mut from, mut to) = (settings.night_from, settings.night_to);
+                ui.horizontal(|ui| {
+                    ui.label("From");
+                    fn hour(h: &mut u8) -> egui::DragValue<'_> {
+                        egui::DragValue::new(h).range(0..=23).suffix(":00").speed(0.1)
+                    }
+                    let a = ui.add(hour(&mut from)).changed();
+                    ui.label("to");
+                    let b = ui.add(hour(&mut to)).changed();
+                    if a || b {
+                        self.core.update_settings(|s| (s.night_from, s.night_to) = (from, to));
+                    }
+                });
+            }
+            let mut lock = settings.dim_on_lock;
+            if ui.checkbox(&mut lock, "Dim while the computer is locked").changed() {
+                self.core.update_settings(|s| s.dim_on_lock = lock);
+            }
+            if night || lock {
+                let mut level = settings.dim_brightness;
+                ui.label("Brightness while dimmed (0 = off)");
+                if ui.add(egui::Slider::new(&mut level, 0..=100).suffix(" %")).changed() {
+                    self.core.update_settings(|s| s.dim_brightness = level);
+                }
+            }
+        });
         card(ui, "Rotation (as mounted)", |ui| {
             ui.horizontal(|ui| {
                 for deg in [0, 90, 180, 270] {
@@ -343,6 +385,21 @@ impl Window {
                 }
             }
         });
+        card(ui, "Color", |ui| {
+            let mut color = settings.clock_color;
+            ui.horizontal_wrapped(|ui| {
+                for (name, preset) in CLOCK_COLORS {
+                    if swatch(ui, preset, color == preset).on_hover_text(name).clicked() {
+                        color = preset;
+                    }
+                }
+                ui.color_edit_button_srgb(&mut color).on_hover_text("Custom");
+            });
+            if color != settings.clock_color {
+                self.core.update_settings(|s| s.clock_color = color);
+                self.core.send(Cmd::Show(PageKind::Clock));
+            }
+        });
         card(ui, "Weather", |ui| {
             if ui.add(egui::TextEdit::singleline(&mut city).hint_text("City (empty = off)")).changed() {
                 self.core.update_settings(|s| s.weather_city = city);
@@ -352,7 +409,10 @@ impl Window {
     }
 
     fn pc_tab(&mut self, ui: &mut egui::Ui) {
-        let current = self.core.settings.lock().unwrap().pc_face;
+        let (current, every) = {
+            let s = self.core.settings.lock().unwrap();
+            (s.pc_face, s.speed_every_hours)
+        };
         card(ui, "Style", |ui| {
             for face in PcFace::ALL {
                 if ui.radio(current == face, face.name()).clicked() {
@@ -360,6 +420,17 @@ impl Window {
                     self.core.send(Cmd::Show(PageKind::Pc));
                 }
             }
+        });
+        card(ui, "Internet speed test", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (hours, name) in [(0, "Off"), (1, "Hourly"), (6, "Every 6 h"), (24, "Daily")] {
+                    if ui.radio(every == hours, name).clicked() {
+                        self.core.update_settings(|s| s.speed_every_hours = hours);
+                    }
+                }
+            });
+            let note = "Measured against a nearby speedtest.net server. One test can transfer hundreds of MB.";
+            ui.label(RichText::new(note).color(MUTED).size(12.0));
         });
         card(ui, "What is shown", |ui| {
             ui.label("CPU and GPU load and temperature, RAM and internet speed.");
@@ -369,9 +440,6 @@ impl Window {
                 "GPU: AMD straight from the system, NVIDIA through nvidia-smi."
             };
             ui.label(RichText::new(note).color(MUTED).size(12.0));
-            let speed = "Speed is measured against the nearest speedtest.net server after start and then every hour. \
-                         It appears once measured.";
-            ui.label(RichText::new(speed).color(MUTED).size(12.0));
         });
     }
 
@@ -397,10 +465,44 @@ impl Window {
 
     fn media_tab(&mut self, ui: &mut egui::Ui) {
         let media = self.core.media.lock().unwrap().clone();
-        let names = self.core.settings.lock().unwrap().slot_names.clone();
+        let name = self.core.settings.lock().unwrap().media_name.clone();
         let connected = self.core.status.lock().unwrap().connected;
-        card(ui, "Media stored in the display", |ui| {
-            ui.label(RichText::new("They play on the Media page, also when the app is not running. A picture, or a video up to 60 s (video needs ffmpeg).").color(MUTED).size(12.0));
+        let filled = media.slots.as_ref().map(|s| s.contains(&true));
+        let ready = connected && media.busy.is_none();
+        card(ui, "Picture or video in the display", |ui| {
+            ui.label(RichText::new("It plays on the Media page, also when the app is not running. A picture, or a video up to 60 s (video needs ffmpeg).").color(MUTED).size(12.0));
+            let text = match filled {
+                Some(true) if name.is_empty() => "Something is stored",
+                Some(true) => &name,
+                Some(false) => "Nothing stored",
+                None => "Unknown",
+            };
+            ui.add(egui::Label::new(text).truncate());
+            ui.horizontal(|ui| {
+                // Anything already there is lost, so ask by a second click.
+                let asking = self.confirm == Some(false);
+                let upload = if asking { "Really replace?" } else { "Upload…" };
+                if ui.add_enabled(ready, egui::Button::new(upload)).clicked() {
+                    if filled != Some(false) && !asking {
+                        self.confirm = Some(false);
+                    } else {
+                        self.confirm = None;
+                        self.pick_file();
+                    }
+                }
+                let asking = self.confirm == Some(true);
+                let delete = if asking { "Really delete?" } else { "Delete" };
+                if ui.add_enabled(ready && filled != Some(false), egui::Button::new(delete)).clicked() {
+                    if asking {
+                        self.confirm = None;
+                        self.core.update_media(|m| m.busy = Some(("Deleting…".into(), 0.0)));
+                        self.core.send(Cmd::Clear);
+                    } else {
+                        self.confirm = Some(true);
+                    }
+                }
+            });
+            ui.label(RichText::new("Uploading replaces everything stored in the display, also files saved by other programs.").color(MUTED).size(12.0));
             if let Some((text, progress)) = &media.busy {
                 ui.add(egui::ProgressBar::new(*progress).text(text.as_str()));
             } else if let Some(m) = &media.message {
@@ -410,51 +512,14 @@ impl Window {
                 ui.label(RichText::new("The display is not connected.").color(ORANGE).size(12.0));
             }
         });
-        let ready = connected && media.busy.is_none();
-        for slot in 0..PageKind::SLOTS {
-            let filled = media.slots.as_ref().and_then(|s| s.get(slot).copied());
-            card(ui, &format!("Slot {}", slot + 1), |ui| {
-                let text = match filled {
-                    Some(true) if names[slot].is_empty() => "In use",
-                    Some(true) => &names[slot],
-                    Some(false) => "Empty",
-                    None => "Unknown",
-                };
-                ui.add(egui::Label::new(text).truncate());
-                ui.horizontal(|ui| {
-                    // Anything already there is lost, so ask by a second click.
-                    let asking = self.confirm == Some((slot, false));
-                    let upload = if asking { "Really replace?" } else { "Upload…" };
-                    if ui.add_enabled(ready, egui::Button::new(upload)).clicked() {
-                        if filled != Some(false) && !asking {
-                            self.confirm = Some((slot, false));
-                        } else {
-                            self.confirm = None;
-                            self.pick_file(slot);
-                        }
-                    }
-                    let asking = self.confirm == Some((slot, true));
-                    let delete = if asking { "Really delete?" } else { "Delete" };
-                    if ui.add_enabled(ready && filled != Some(false), egui::Button::new(delete)).clicked() {
-                        if asking {
-                            self.confirm = None;
-                            self.core.update_media(|m| m.busy = Some(("Deleting…".into(), 0.0)));
-                            self.core.send(Cmd::Clear(slot));
-                        } else {
-                            self.confirm = Some((slot, true));
-                        }
-                    }
-                });
-            });
-        }
     }
 
-    fn pick_file(&self, slot: usize) {
+    fn pick_file(&self) {
         let core = self.core.clone();
         std::thread::spawn(move || {
             let types: Vec<&str> = media::IMAGE_TYPES.iter().chain(&media::VIDEO_TYPES).copied().collect();
             if let Some(path) = rfd::FileDialog::new().add_filter("Pictures and videos", &types).pick_file() {
-                core.upload(slot, path);
+                core.upload(path);
             }
         });
     }
@@ -650,6 +715,16 @@ fn pretty(hotkey: &str) -> String {
         .replace("Key", "")
         .replace("Digit", "")
         .replace('+', " + ")
+}
+
+/// A round colour sample, ringed when selected.
+fn swatch(ui: &mut egui::Ui, [r, g, b]: [u8; 3], selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+    ui.painter().circle_filled(rect.center(), 8.0, Color32::from_rgb(r, g, b));
+    if selected {
+        ui.painter().circle_stroke(rect.center(), 10.5, Stroke::new(1.5, Color32::WHITE));
+    }
+    response
 }
 
 /// A greyed-out tab with a small padlock.

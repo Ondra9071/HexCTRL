@@ -32,7 +32,7 @@ struct Current {
     relative_humidity_2m: f32,
 }
 
-fn fetch(agent: &ureq::Agent, city: &str) -> Result<String> {
+fn fetch(agent: &ureq::Agent, city: &str, fahrenheit: bool) -> Result<String> {
     let places: Places = agent
         .get("https://geocoding-api.open-meteo.com/v1/search")
         .query("name", city)
@@ -46,12 +46,14 @@ fn fetch(agent: &ureq::Agent, city: &str) -> Result<String> {
         .query("latitude", place.latitude.to_string())
         .query("longitude", place.longitude.to_string())
         .query("current", "temperature_2m,relative_humidity_2m")
+        .query("temperature_unit", if fahrenheit { "fahrenheit" } else { "celsius" })
         .call()?
         .body_mut()
         .read_json()?;
     Ok(format!(
-        "{} °C · {:.0} %",
-        format!("{:.1}", f.current.temperature_2m),
+        "{:.1} °{} · {:.0} %",
+        f.current.temperature_2m,
+        if fahrenheit { 'F' } else { 'C' },
         f.current.relative_humidity_2m
     ))
 }
@@ -62,16 +64,19 @@ pub fn spawn(settings: Arc<Mutex<Settings>>) -> Arc<Mutex<Option<String>>> {
     let shared = out.clone();
     std::thread::spawn(move || {
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().into();
-        let (mut city, mut next) = (String::new(), Instant::now());
+        let (mut asked, mut next) = ((String::new(), false), Instant::now());
         loop {
-            let wanted = settings.lock().unwrap().weather_city.trim().to_string();
-            if wanted != city {
-                city = wanted;
+            let wanted = {
+                let s = settings.lock().unwrap();
+                (s.weather_city.trim().to_string(), s.fahrenheit)
+            };
+            if wanted != asked {
+                asked = wanted;
                 next = Instant::now();
                 *shared.lock().unwrap() = None;
             }
-            if !city.is_empty() && Instant::now() >= next {
-                match fetch(&agent, &city) {
+            if !asked.0.is_empty() && Instant::now() >= next {
+                match fetch(&agent, &asked.0, asked.1) {
                     Ok(line) => {
                         *shared.lock().unwrap() = Some(line);
                         next = Instant::now() + Duration::from_secs(900);

@@ -6,6 +6,7 @@ use std::process::Command;
 use anyhow::{Context as _, Result, bail};
 use image::imageops::FilterType;
 
+use crate::config::config_dir;
 use crate::render;
 
 pub const IMAGE_TYPES: [&str; 5] = ["png", "jpg", "jpeg", "bmp", "webp"];
@@ -58,7 +59,10 @@ fn video(path: &Path, rotation: u16) -> Result<Vec<u8>> {
         270 => ",transpose=2",
         _ => "",
     };
-    let out = std::env::temp_dir().join(format!("hexctrl-{}.mp4", std::process::id()));
+    // Not in the shared temp directory, where another user could plant a link under this name.
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let out = dir.join(format!("convert-{}.mp4", std::process::id()));
     let mut error = String::new();
     // Distributions without x264 ship OpenH264.
     for encoder in ["libx264", "libopenh264"] {

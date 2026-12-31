@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, VariableFont, point};
 use anyhow::{Result, anyhow};
-use chrono::{Datelike, NaiveDateTime, Timelike};
+use chrono::{NaiveDateTime, Timelike};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use tiny_skia::{
     Color, FillRule, FilterQuality, GradientStop, LinearGradient, LineCap, LineJoin, Paint, Path, PathBuilder, Pattern,
@@ -25,8 +25,6 @@ const COVER_Y: f32 = 60.0;
 const COVER_RADIUS: f32 = 22.0;
 
 pub static INTER: &[u8] = include_bytes!("../assets/Inter.ttf");
-/// `MM-DD<tab>name`, Czech civil calendar (source: Czech Wikipedia, "Jmeniny v Česku").
-static NAME_DAYS: &str = include_str!("../assets/svatky.tsv");
 
 #[derive(Clone, Copy)]
 enum Weight {
@@ -49,12 +47,40 @@ pub struct ClockView<'a> {
     /// Temperature and humidity, if a city is set.
     pub weather: Option<&'a str>,
     pub face: ClockFace,
+    /// Highlight colour.
+    pub color: [u8; 3],
+    pub twelve_hour: bool,
+}
+
+impl ClockView<'_> {
+    fn hour(&self) -> u32 {
+        if self.twelve_hour { self.now.hour12().1 } else { self.now.hour() }
+    }
+
+    fn time(&self) -> String {
+        format!("{}:{:02}", self.hour(), self.now.minute())
+    }
+
+    /// "AM" or "PM" with the 12-hour clock.
+    fn half(&self) -> Option<&'static str> {
+        self.twelve_hour.then(|| if self.now.hour12().0 { "PM" } else { "AM" })
+    }
+
+    fn accent(&self) -> Color {
+        self.tint(0.0)
+    }
+
+    /// The highlight colour mixed with white; `pale` goes 0..1.
+    fn tint(&self, pale: f32) -> Color {
+        let [r, g, b] = self.color.map(|c| (c as f32 + (255.0 - c as f32) * pale) as u8);
+        Color::from_rgba8(r, g, b, 255)
+    }
 }
 
 pub enum Scene<'a> {
     Clock(ClockView<'a>),
     Pc(&'a PcStats, PcFace),
-    Claude { usage: Option<&'a Usage>, linked: bool },
+    Claude { usage: Option<&'a Usage>, linked: bool, twelve_hour: bool },
     /// The media page with nothing stored: just a play symbol.
     NoMedia,
     /// The stored picture; `None` when the device draws it itself and only the window needs a frame.
@@ -95,7 +121,7 @@ impl Renderer {
         match scene {
             Scene::Clock(v) => self.clock(&mut pm, v),
             Scene::Pc(stats, face) => self.pc(&mut pm, stats, *face),
-            Scene::Claude { usage, linked } => self.claude(&mut pm, *usage, *linked),
+            Scene::Claude { usage, linked, twelve_hour } => self.claude(&mut pm, *usage, *linked, *twelve_hour),
             Scene::NoMedia => self.no_media(&mut pm),
             Scene::Stored(picture) => match picture {
                 Some(p) => pm.draw_pixmap(0, 0, p.as_ref(), &PixmapPaint::default(), Transform::identity(), None),
@@ -145,7 +171,7 @@ impl Renderer {
         let hours = (v.now.hour() % 12) as f32 + minutes / 60.0;
         line(pm, hours / 12.0, -18.0, 108.0, white, 12.0);
         line(pm, minutes / 60.0, -22.0, 172.0, white, 8.0);
-        let accent = Color::from_rgba8(255, 165, 62, 255);
+        let accent = v.accent();
         line(pm, v.now.second() as f32 / 60.0, -34.0, 196.0, accent, 3.5);
         let hub = PathBuilder::from_circle(C, C, 10.0).expect("circle");
         pm.fill_path(&hub, &paint(accent), FillRule::Winding, Transform::identity(), None);
@@ -153,11 +179,14 @@ impl Renderer {
 
     fn clock_big(&self, pm: &mut Pixmap, v: &ClockView) {
         let white = Color::from_rgba8(255, 255, 255, 255);
-        let accent = Color::from_rgba8(255, 165, 62, 255);
+        let accent = v.accent();
         let grey = Color::from_rgba8(255, 255, 255, 170);
-        self.text_centered(pm, &format!("{:02}", v.now.hour()), Weight::Bold, 215.0, 226.0, white, true);
+        self.text_centered(pm, &format!("{:02}", v.hour()), Weight::Bold, 215.0, 226.0, white, true);
         self.text_centered(pm, &format!("{:02}", v.now.minute()), Weight::Bold, 215.0, 390.0, accent, true);
-        let date = v.now.format("%a %-d %b").to_string();
+        let mut date = v.now.format("%a %-d %b").to_string();
+        if let Some(half) = v.half() {
+            date = format!("{date} · {half}");
+        }
         self.text_centered(pm, &date, Weight::SemiBold, 25.0, 54.0, grey, false);
     }
 
@@ -165,14 +194,18 @@ impl Renderer {
         let second = v.now.second() as f32 / 60.0;
         let minute = (v.now.minute() as f32 + second) / 60.0;
         let hour = ((v.now.hour() % 12) as f32 + minute) / 12.0;
-        draw_gauge(pm, 224.0, hour, Color::from_rgba8(255, 105, 120, 255));
-        draw_gauge(pm, 203.0, minute, Color::from_rgba8(255, 165, 62, 255));
-        draw_gauge(pm, 182.0, second, Color::from_rgba8(72, 201, 180, 255));
+        // The same colour, paler towards the inside.
+        for (radius, frac, pale) in [(224.0, hour, 0.0), (203.0, minute, 0.35), (182.0, second, 0.65)] {
+            draw_gauge(pm, radius, frac, v.tint(pale));
+        }
         let white = Color::from_rgba8(255, 255, 255, 255);
         let grey = Color::from_rgba8(255, 255, 255, 180);
-        let time = format!("{}:{:02}", v.now.hour(), v.now.minute());
+        let time = v.time();
         self.text_centered(pm, &time, Weight::Bold, 104.0, 262.0, white, true);
         self.text_centered(pm, &long_date(&v.now), Weight::Medium, 25.0, 312.0, grey, false);
+        if let Some(half) = v.half() {
+            self.text_centered(pm, half, Weight::SemiBold, 22.0, 352.0, v.accent(), false);
+        }
         if let Some(weather) = v.weather {
             self.text_centered(pm, weather, Weight::Medium, 25.0, 156.0, grey, false);
         }
@@ -182,8 +215,16 @@ impl Renderer {
         // Pure black instead of the gradient.
         pm.fill(Color::BLACK);
         let white = Color::from_rgba8(255, 255, 255, 255);
-        let time = format!("{}:{:02}", v.now.hour(), v.now.minute());
-        self.text_centered(pm, &time, Weight::Medium, 158.0, 288.0, white, true);
+        let parts = [(v.hour().to_string(), white), (":".into(), v.accent()), (format!("{:02}", v.now.minute()), white)];
+        let width = |text: &str| self.width(text, Weight::Medium, 158.0, true);
+        let mut x = C - parts.iter().map(|(text, _)| width(text)).sum::<f32>() / 2.0;
+        for (text, color) in &parts {
+            self.draw_text(pm, text, Weight::Medium, 158.0, x, 288.0, *color, true);
+            x += width(text);
+        }
+        if let Some(half) = v.half() {
+            self.text_centered(pm, half, Weight::SemiBold, 28.0, 344.0, v.accent(), false);
+        }
     }
 
     fn clock_dial(&self, pm: &mut Pixmap, v: &ClockView) {
@@ -196,7 +237,7 @@ impl Renderer {
             pb.move_to(C + inner * a.cos(), C + inner * a.sin());
             pb.line_to(C + outer * a.cos(), C + outer * a.sin());
             let color = if i <= v.now.second() {
-                Color::from_rgba8(255, 165, 62, 255)
+                v.accent()
             } else {
                 Color::from_rgba8(255, 255, 255, if major { 62 } else { 36 })
             };
@@ -205,15 +246,14 @@ impl Renderer {
 
         let white = Color::from_rgba8(255, 255, 255, 255);
         let grey = Color::from_rgba8(255, 255, 255, 190);
-        let faint = Color::from_rgba8(255, 255, 255, 120);
         if let Some(weather) = v.weather {
             self.text_centered(pm, weather, Weight::Medium, 29.0, 128.0, grey, false);
         }
-        let time = format!("{}:{:02}", v.now.hour(), v.now.minute());
-        self.text_centered(pm, &time, Weight::Bold, 120.0, 260.0, white, true);
-        self.text_centered(pm, &long_date(&v.now), Weight::Medium, 29.0, 312.0, grey, false);
-        if let Some(name) = name_day(v.now.month(), v.now.day()) {
-            self.text_centered(pm, &format!("Name day: {name}"), Weight::Medium, 23.0, 354.0, faint, false);
+        let time = v.time();
+        self.text_centered(pm, &time, Weight::Bold, 120.0, 272.0, white, true);
+        self.text_centered(pm, &long_date(&v.now), Weight::Medium, 29.0, 332.0, grey, false);
+        if let Some(half) = v.half() {
+            self.text_centered(pm, half, Weight::SemiBold, 22.0, 376.0, v.accent(), false);
         }
     }
 
@@ -339,7 +379,7 @@ impl Renderer {
         self.text_centered(pm, "Mbit/s", Weight::Medium, 18.0 * scale, baseline + 26.0, unit, false);
     }
 
-    fn claude(&self, pm: &mut Pixmap, usage: Option<&Usage>, linked: bool) {
+    fn claude(&self, pm: &mut Pixmap, usage: Option<&Usage>, linked: bool, twelve_hour: bool) {
         let orange = Color::from_rgba8(217, 126, 88, 255);
         let (white, grey) = (Color::from_rgba8(255, 255, 255, 255), Color::from_rgba8(255, 255, 255, 185));
         let faint = Color::from_rgba8(255, 255, 255, 130);
@@ -362,9 +402,9 @@ impl Renderer {
             return;
         };
         self.text_centered(pm, &format!("{:.0} %", five.percent()), Weight::Bold, 118.0, 262.0, white, true);
-        self.text_centered(pm, &format!("5h limit · reset {}", fmt_reset(five.resets_at, false)), Weight::Medium, 27.0, 320.0, white, false);
+        self.text_centered(pm, &format!("5h limit · reset {}", fmt_reset(five.resets_at, false, twelve_hour)), Weight::Medium, 27.0, 320.0, white, false);
         if let Some(week) = week {
-            let line = format!("Week {:.0} % · reset {}", week.percent(), fmt_reset(week.resets_at, true));
+            let line = format!("Week {:.0} % · reset {}", week.percent(), fmt_reset(week.resets_at, true, twelve_hour));
             self.text_centered(pm, &line, Weight::Medium, 23.0, 362.0, faint, false);
         }
     }
@@ -531,11 +571,6 @@ fn long_date(d: &NaiveDateTime) -> String {
     d.format("%A %-d %B").to_string()
 }
 
-fn name_day(month: u32, day: u32) -> Option<&'static str> {
-    let key = format!("{month:02}-{day:02}\t");
-    NAME_DAYS.lines().find_map(|l| l.strip_prefix(key.as_str()))
-}
-
 fn clock_background() -> Pixmap {
     let mut pm = Pixmap::new(SIZE, SIZE).expect("dimensions > 0");
     for (i, px) in pm.data_mut().chunks_exact_mut(4).enumerate() {
@@ -584,6 +619,13 @@ fn draw_dots(pm: &mut Pixmap, current: usize, count: usize) {
 
 /// How long the speed result takes to pop in.
 pub const POP: Duration = Duration::from_millis(600);
+
+/// A switched-off screen.
+pub fn blank() -> Pixmap {
+    let mut pm = Pixmap::new(SIZE, SIZE).expect("dimensions > 0");
+    pm.fill(Color::BLACK);
+    pm
+}
 
 /// A short slide with a fade from one page to the next; `t` goes 0..1, `direction` is ±1.
 pub fn transition(from: &Pixmap, to: &Pixmap, t: f32, direction: f32) -> Pixmap {
@@ -653,10 +695,10 @@ fn vertical_gradient(pm: &mut Pixmap, top: [u8; 3], bottom: [u8; 3]) {
 }
 
 /// Local time of a reset, with the weekday for the weekly limit.
-fn fmt_reset(unix: u64, with_day: bool) -> String {
+fn fmt_reset(unix: u64, with_day: bool, twelve_hour: bool) -> String {
     let Some(t) = chrono::DateTime::from_timestamp(unix as i64, 0) else { return "—".into() };
     let t = t.with_timezone(&chrono::Local);
-    let time = format!("{:02}:{:02}", t.hour(), t.minute());
+    let time = t.format(if twelve_hour { "%-I:%M %p" } else { "%H:%M" }).to_string();
     if !with_day {
         return time;
     }
@@ -896,10 +938,15 @@ mod tests {
 
     #[test]
     fn calendar() {
+        let view = |hour, twelve_hour| {
+            let now = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap().and_hms_opt(hour, 5, 0).unwrap();
+            ClockView { now, weather: None, face: ClockFace::Dial, color: [255; 3], twelve_hour }
+        };
+        assert_eq!((view(0, true).time(), view(0, true).half()), ("12:05".into(), Some("AM")));
+        assert_eq!((view(15, true).time(), view(15, true).half()), ("3:05".into(), Some("PM")));
+        assert_eq!((view(15, false).time(), view(15, false).half()), ("15:05".into(), None));
         let d = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap().and_hms_opt(12, 16, 0).unwrap();
         assert_eq!(long_date(&d), "Tuesday 22 December");
-        assert_eq!(name_day(12, 22), Some("Šimon"));
-        assert_eq!(name_day(1, 1), None);
     }
 
     #[test]

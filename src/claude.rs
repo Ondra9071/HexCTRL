@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::config_dir;
+use crate::config::{config_dir, write_private};
 
 pub const ARG: &str = "claude-statusline";
 
@@ -181,13 +181,10 @@ fn read_settings() -> Result<(PathBuf, String, Value)> {
 }
 
 fn write_settings(path: &PathBuf, value: &Value) -> Result<()> {
-    fs::create_dir_all(path.parent().context("cesta")?)?;
     // Follow a symlinked settings file (dotfiles) instead of replacing the link.
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-    let tmp = target.with_extension("hexctrl-tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(value)? + "\n")?;
-    fs::rename(tmp, target)?;
-    Ok(())
+    // The file may hold API keys, so its permissions must not get any wider.
+    write_private(&target, (serde_json::to_string_pretty(value)? + "\n").as_bytes())
 }
 
 pub fn is_linked() -> bool {
@@ -199,10 +196,10 @@ pub fn link() -> Result<()> {
     let previous = link_settings(&mut value, &own_command()?)?;
     fs::create_dir_all(config_dir())?;
     if let Some(previous) = previous {
-        fs::write(previous_path(), serde_json::to_vec(&previous)?)?;
+        write_private(&previous_path(), &serde_json::to_vec(&previous)?)?;
     }
     if path.exists() {
-        fs::write(path.with_extension("json.hexctrl-backup"), text)?;
+        write_private(&path.with_extension("json.hexctrl-backup"), text.as_bytes())?;
     }
     write_settings(&path, &value)
 }
@@ -210,6 +207,10 @@ pub fn link() -> Result<()> {
 /// Restores the status line that was there before.
 pub fn unlink() -> Result<()> {
     let (path, _, mut value) = read_settings()?;
+    // A status line the user has set up since then is left alone.
+    if !value["statusLine"]["command"].as_str().is_some_and(|c| c.contains(ARG)) {
+        return Ok(());
+    }
     let previous: Option<Value> = fs::read_to_string(previous_path()).ok().and_then(|t| serde_json::from_str(&t).ok());
     if let Some(map) = value.as_object_mut() {
         match previous {

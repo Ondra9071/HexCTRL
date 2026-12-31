@@ -29,9 +29,20 @@ SOFTWARE.
 
 ------------------------------------------------------------------------
 
-The name days (assets/svatky.tsv) are taken from the Czech Wikipedia article
-"Jmeniny v Česku", https://cs.wikipedia.org/wiki/Jmeniny_v_%C4%8Cesku, under
-CC BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/
+Linux builds contain libusb (https://libusb.info), statically linked through the
+libusb1-sys crate, under the GNU Lesser General Public License 2.1 or later,
+https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html. The complete source of
+this program is public, so it can be rebuilt against a changed libusb.
+
+------------------------------------------------------------------------
+
+The settings window uses the fonts built into egui (epaint_default_fonts), under
+the SIL Open Font License 1.1 and the Ubuntu Font Licence 1.0.
+
+------------------------------------------------------------------------
+
+The other Rust crates, listed in Cargo.lock, are under their own licences,
+mostly MIT and Apache-2.0.
 
 ------------------------------------------------------------------------
 
