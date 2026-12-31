@@ -1,0 +1,21 @@
+# Build output
+/target/
+/dist/
+*.AppImage
+*.exe
+
+# Login tokens and local settings must never end up in the repository
+.env
+.env.*
+config.json
+token.json
+jellyfin.json
+claude.json
+
+# Editors and systems
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+.claude/settings.local.json

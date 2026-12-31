@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=HexCTRL
+Comment=Clock, music, PC stats and Claude limits on the cooler display
+Exec=hexctrl
+Icon=hexctrl
+Categories=Utility;
+Terminal=false

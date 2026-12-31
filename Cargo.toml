@@ -1,0 +1,51 @@
+[package]
+name = "hexctrl"
+description = "Clock, music, PC stats and Claude limits on the Cooler Master Atmos II display"
+license = "MIT"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ab_glyph = { version = "0.2", features = ["variable-fonts"] }
+anyhow = "1"
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+directories = "6"
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "x11", "wayland"] }
+env_logger = "0.11"
+getrandom = "0.4"
+global-hotkey = "0.11"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+jpeg-encoder = "0.7"
+log = "0.4"
+open = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
+sha2 = "0.11"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+tiny-skia = "0.12"
+ureq = { version = "3", features = ["json"] }
+
+[target.'cfg(unix)'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+rusb = { version = "0.9", features = ["vendored"] }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.28"
+windows-sys = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
